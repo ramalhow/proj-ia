@@ -1,0 +1,354 @@
+\documentclass[11pt, a4paper]{article}
+
+\usepackage[a4paper, margin=2.5cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[brazilian]{babel}
+\usepackage{enumitem}
+\setlist[itemize]{label=-}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\graphicspath{{graficos/}}
+
+\definecolor{linkcolor}{RGB}{0, 102, 204}
+\hypersetup{
+    colorlinks=true,
+    linkcolor=linkcolor,
+    urlcolor=linkcolor,
+    citecolor=linkcolor
+}
+
+\title{
+    \vspace{-1.5cm}
+    \large Instituto Federal de Educação, Ciência e Tecnologia da Paraíba (IFPB) \\
+    Bacharelado em Engenharia da Computação \\
+    Disciplina de Inteligência Artificial \vspace{0.5cm} \\
+    \huge \textbf{Projeto 3: Análise de Sentimentos e Opiniões em Textos de Redes Sociais} \\
+    \Large Relatório Técnico
+}
+\author{
+    Nome do Aluno 1 \\ \href{mailto:aluno1@academico.ifpb.edu.br}{aluno1@academico.ifpb.edu.br} \and
+    Nome do Aluno 2 \\ \href{mailto:aluno2@academico.ifpb.edu.br}{aluno2@academico.ifpb.edu.br} \and
+    Nome do Aluno 3 \\ \href{mailto:aluno3@academico.ifpb.edu.br}{aluno3@academico.ifpb.edu.br}
+}
+\date{Novembro de 2026}
+
+\begin{document}
+
+\maketitle
+\begin{abstract}
+\noindent Este relatório descreve a implementação de um sistema de Processamento de Linguagem Natural (PLN) para classificar sentimentos em mensagens curtas de redes sociais em português. O projeto abrange a coleta e caracterização do corpus, análise exploratória de dados (EDA), pipeline de pré-processamento específico para linguagem informal com prevenção de \textit{Target Leakage}, comparação empírica de sete configurações de aprendizado de máquina supervisionado (combinando Bag of Words, TF-IDF de palavras e TF-IDF de caracteres com Regressão Logística, LinearSVC, MultinomialNB e ComplementNB) frente a um baseline léxico (LeIA), avaliação \textit{out-of-domain} por tema e período temporal, serialização em \texttt{.pkl} e análise crítica de erros e aspectos éticos.
+\end{abstract}
+
+\vspace{0.5cm}
+\tableofcontents
+\vspace{1cm}
+
+% ==============================================================================
+\section{Introdução e Caracterização do Problema}
+% ==============================================================================
+As redes sociais concentram grande volume de opiniões espontâneas sobre produtos, serviços, entretenimento e acontecimentos cotidianos. Contudo, a linguagem utilizada nesses ambientes apresenta forte informalidade, abreviações (\textit{pq}, \textit{agr}, \textit{mm}), gírias, alongamentos (\textit{kkkkkk}, \textit{muuuuito}), erros ortográficos, ironia, emojis e elementos estruturais próprios da plataforma, como URLs, menções (\texttt{@usuario}), marcadores de retweet (\texttt{RT}) e hashtags (\texttt{\#}).
+
+O objetivo deste projeto é desenvolver um pipeline completo e reproduzível de PLN em Python capaz de:
+\begin{itemize}
+    \item pré-processar textos informais preservando sinais afetivos relevantes (como negações, intensificadores e emojis Unicode) sem vazar o rótulo de supervisão distante;
+    \item comparar diferentes técnicas de vetorização e classificadores supervisionados com ajuste de hiperparâmetros e medição de custo computacional (treino, teste e latência em \textit{runtime});
+    \item avaliar a generalização dos modelos tanto no domínio de origem (\textit{in-domain}) quanto em tweets temáticos (\textit{out-of-domain});
+    \item disponibilizar artefatos serializados (\texttt{.pkl}) para inferência em mensagens inéditas com baixa latência.
+\end{itemize}
+
+% ==============================================================================
+\section{Descrição do Corpus e Coleta de Dados}
+% ==============================================================================
+\subsection{Origem e Identificação dos Dados}
+Foi utilizado o conjunto aberto \textit{Portuguese Tweets for Sentiment Analysis}~\cite{datasetKaggle}, obtido programaticamente via biblioteca \texttt{kagglehub}. O repositório reúne tweets em língua portuguesa coletados em 2018 e organizados em arquivos com e sem tema explícito:
+\begin{itemize}
+    \item \textbf{Corpus principal (\texttt{NoThemeTweets.csv}):} contém 785.814 registros originais sem filtro de tema, com os campos \texttt{tweet\_text}, \texttt{tweet\_date} e \texttt{sentiment}.
+    \item \textbf{Conjunto de teste temático (\texttt{TestDatasets/TestTema.csv}):} utilizado para avaliação \textit{out-of-domain} e análises por assunto e período, contendo adicionalmente o campo \texttt{query\_used} (tema de busca).
+\end{itemize}
+
+\subsection{Licença e Termos de Uso}
+O conjunto de dados é disponibilizado publicamente na plataforma Kaggle (licença especificada no cartão do dataset na página do repositório, para uso educacional e de pesquisa), com atribuição explícita ao autor/repositório original~\cite{datasetKaggle}. Em conformidade com os termos de uso e com as diretrizes éticas do projeto, os arquivos brutos não foram redistribuídos no repositório de código (sendo baixados sob demanda via \texttt{kagglehub}), e nenhuma tentativa de identificação de usuários por trás das menções foi realizada.
+
+\subsection{Amostragem, Rótulos e Prevenção de Vazamento}
+Os rótulos dos conjuntos \texttt{NoThemeTweets.csv} e \texttt{TestTema.csv} (\texttt{Positivo} e \texttt{Negativo}) foram originalmente gerados por \textbf{supervisão distante} a partir da presença de emoticons ASCII positivos (como \texttt{:)}) ou negativos (como \texttt{:(}) nos tweets. Optou-se por trabalhar com essa formulação binária porque os arquivos principais e de teste temático do repositório contêm exclusivamente essas duas classes (a classe \texttt{Neutro} aparece apenas em arquivos auxiliares distintos, como \texttt{TweetsNeutralHash.csv} e \texttt{Train3Classes.csv}). Para viabilizar experimentos iterativos locais com validação cruzada, aplicou-se uma amostragem estratificada inicial de 10.000 registros sobre \texttt{NoThemeTweets.csv}. Após a limpeza textual, remoção de textos vazios, deduplicação por \texttt{tweet\_text\_limpo} (321 duplicatas removidas, 3,22\%) e remoção anti-vazamento de 36 tweets que também constavam em \texttt{TestTema.csv}, o corpus principal consolidou \textbf{9.627 registros únicos} (7.701 para treino e 1.926 para teste interno). Já \texttt{TestTema.csv} resultou em \textbf{4.869 registros únicos} após deduplicação (113 duplicatas removidas, 2,27\%).
+
+% ==============================================================================
+\section{Análise Exploratória de Dados (EDA)}
+% ==============================================================================
+A análise exploratória foi conduzida sobre os 9.627 tweets únicos limpos do corpus principal, revelando as seguintes características:
+\begin{itemize}
+    \item \textbf{Desbalanceamento de classes:} observou-se predominância da classe \textbf{Negativo}, com 6.401 registros (66,49\%), frente a 3.226 registros da classe \textbf{Positivo} (33,51\%), razão aproximada de 2:1. Esse desequilíbrio justifica o uso do \textbf{F1-Macro} como métrica principal e a avaliação de \texttt{class\_weight="balanced"} nos classificadores.
+    \item \textbf{Tamanho das mensagens:} após a limpeza, os tweets apresentaram média de 9,22 palavras (mediana de 7 palavras, desvio padrão de 7,55) e média de 50,97 caracteres. Mensagens positivas mostraram-se ligeiramente mais longas (média de 10,00 palavras) que as negativas (média de 8,83 palavras).
+    \item \textbf{Vocabulário e diversidade lexical:} foram contabilizados 88.745 tokens no total, com vocabulário distinto de 12.026 termos (\textit{Type-Token Ratio} $\text{TTR} = 0{,}1355$) e tamanho médio de 4,66 caracteres por palavra (mediana de 4). A classe Positivo apresentou maior diversidade lexical ($\text{TTR} = 0{,}2188$, 7.057 termos únicos em 32.248 tokens) que a classe Negativo ($\text{TTR} = 0{,}1415$, 7.992 termos únicos em 56.497 tokens).
+\end{itemize}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.72\textwidth]{01_eda_distribuicao_classes.png}
+    \caption{Distribuição das classes no corpus principal limpo (9.627 tweets).}
+    \label{fig:eda_classes}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.78\textwidth]{02_eda_tamanho_mensagens.png}
+    \caption{Distribuição do número de palavras por tweet após limpeza (recorte até P99).}
+    \label{fig:eda_tamanho}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \begin{minipage}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{03_1_eda_top_termos_negativo.png}
+    \end{minipage}
+    \hfill
+    \begin{minipage}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{03_2_eda_top_termos_positivo.png}
+    \end{minipage}
+    \caption{Top 10 termos mais frequentes após limpeza nas classes Negativo (esquerda) e Positivo (direita).}
+    \label{fig:eda_termos}
+\end{figure}
+
+Observa-se na Figura~\ref{fig:eda_termos} que termos como \textit{não}, \textit{querer}, \textit{meu} e \textit{pra} aparecem no topo de ambas as classes, reforçando que palavras isoladas frequentemente não bastam para separar polaridades sem contexto ou n-gramas. A Figura~\ref{fig:eda_temporal} apresenta ainda a distribuição temporal das mensagens no corpus principal por mês.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.78\textwidth]{03b_eda_distribuicao_temporal.png}
+    \caption{Distribuição temporal das mensagens por sentimento no corpus principal.}
+    \label{fig:eda_temporal}
+\end{figure}
+
+% ==============================================================================
+\section{Pipeline de Pré-processamento e Representação}
+% ==============================================================================
+\subsection{Tratamento Específico para Redes Sociais e Prevenção de \textit{Target Leakage}}
+O pré-processamento foi implementado em duas camadas:
+\begin{enumerate}
+    \item \textbf{Limpeza em string (\texttt{pre\_limpar\_string}):} decodificação de entidades HTML (\texttt{html.unescape}), normalização Unicode (\texttt{NFKC}), remoção de URLs, menções (\texttt{@usuario}) e marcadores de retweet (\texttt{RT}), conversão para minúsculas e redução de alongamentos repetitivos para no máximo dois caracteres consecutivos (ex.: \textit{kkkkkk} $\rightarrow$ \textit{kk}, \textit{muuuuito} $\rightarrow$ \textit{muuito}).
+    \item \textbf{Remoção de emoticons de supervisão distante:} como os rótulos do dataset foram criados a partir da presença de \texttt{:)} e \texttt{:(}, mantê-los nas features faria o modelo aprender um atalho artificial (\textit{Target Leakage}). Aplicou-se a expressão regular \texttt{RE\_EMOTICONS\_LEAKAGE} para removê-los de forma segura (com proteção contra falsos positivos em horários como \texttt{18:30} e frações como \texttt{8/10}).
+    \item \textbf{Tokenização e lematização com spaCy:} utilizou-se o modelo \texttt{pt\_core\_news\_sm}~\cite{bibliotecaSpacy} com \texttt{parser} e \texttt{ner} desabilitados para maior desempenho, preservando emojis Unicode (categoria \texttt{So}), removendo pontuação e números, mantendo o texto de hashtags sem o símbolo \texttt{\#} e descartando tokens de 1 caractere ou sem letras.
+\end{enumerate}
+
+\subsection{Tratamento de Negações e Palavras Relevantes}
+A remoção padrão de \textit{stopwords} do NLTK foi customizada subtraindo-se um conjunto curado de palavras funcionais essenciais para polaridade (\texttt{PALAVRAS\_RELEVANTES\_SENTIMENTO}), incluindo advérbios de negação (\textit{não}, \textit{nem}, \textit{nunca}, \textit{jamais}, \textit{nada}, \textit{ninguém}), intensificadores/atenuadores (\textit{muito}, \textit{mais}, \textit{menos}, \textit{demais}, \textit{extremamente}), conjunções adversativas (\textit{mas}, \textit{porém}, \textit{embora}), preposições direcionais (\textit{sem}, \textit{contra}) e pronomes (\textit{eu}, \textit{você}, \textit{meu}). Durante a filtragem, verificou-se tanto o lema quanto a forma original do token.
+
+\subsection{Representação Textual}
+Foram implementadas e comparadas quatro famílias de representação vetorial no \texttt{scikit-learn}~\cite{bibliotecaSklearn}, além de uma abordagem léxica:
+\begin{itemize}
+    \item \textbf{Bag of Words (BoW):} \texttt{CountVectorizer} com unigramas e bigramas \texttt{(1, 2)}, frequência mínima \texttt{min\_df=2} e vocabulário limitado a 20.000 termos (testado em versão binária e de contagem).
+    \item \textbf{TF-IDF de Palavras:} \texttt{TfidfVectorizer} em \texttt{float32} com ajuste de \texttt{ngram\_range} entre \texttt{(1, 1)} e \texttt{(1, 2)}, \texttt{sublinear\_tf} (\textit{True/False}) e \texttt{max\_features} (15.000 a 30.000).
+    \item \textbf{TF-IDF de Caracteres:} \texttt{TfidfVectorizer} com \texttt{analyzer="char\_wb"} e n-gramas de 3 a 5 caracteres (\texttt{max\_features=40000}, \texttt{min\_df=3}), robusto a erros ortográficos, gírias e variações morfológicas informais.
+    \item \textbf{Abordagem Léxica (LeIA):} \textit{Léxico para Inferência Adaptada}, adaptação do VADER para o português, recebendo o texto com limpeza leve (preservando caixa alta e pontuação, mas sem emoticons de leakage).
+\end{itemize}
+
+% ==============================================================================
+\section{Metodologia Experimental e Classificação}
+% ==============================================================================
+Para garantir comparação justa, realizou-se um único particionamento estratificado por índices (\textbf{80\% treino = 7.701 tweets}, \textbf{20\% teste = 1.926 tweets}), compartilhado entre todos os modelos. Os classificadores supervisionados selecionados foram:
+\begin{itemize}
+    \item \textbf{Regressão Logística (\texttt{LogisticRegression}):} modelo linear probabilístico regularizado (ajuste de $C \in \{0{,}5; 1{,}0; 3{,}0\}$ e \texttt{class\_weight}).
+    \item \textbf{SVM Linear (\texttt{LinearSVC}):} classificador de margem máxima eficiente para espaços esparsos de alta dimensão (ajuste de $C \in \{0{,}1; 0{,}5; 1{,}0\}$ e \texttt{class\_weight}).
+    \item \textbf{Multinomial Naive Bayes (\texttt{MultinomialNB}) e Complement Naive Bayes (\texttt{ComplementNB}):} modelos probabilísticos leves adequados à contagem/pesos de termos, com \texttt{ComplementNB} especialmente indicado para classes desbalanceadas (ajuste de $\alpha \in \{0{,}1; 0{,}5; 1{,}0; 2{,}0\}$).
+\end{itemize}
+
+Todo ajuste de hiperparâmetros ocorreu exclusivamente no conjunto de treino via \texttt{GridSearchCV} com validação cruzada estratificada de 5 \textit{folds} (\texttt{StratifiedKFold}), otimizando \texttt{f1\_macro}. Todos os pipelines treinados foram serializados em disco (\texttt{modelos\_pkl/*.pkl}) contendo o objeto \texttt{Pipeline} e os metadados de pré-processamento, com medição de tempo de treino, teste em lote e latência unitária ponta a ponta (\textit{runtime} de 1 tweet por vez).
+
+% ==============================================================================
+\section{Avaliação Experimental e Resultados}
+% ==============================================================================
+A Tabela~\ref{tab:resultados} consolida o desempenho de todos os pipelines avaliados no conjunto de teste padrão (\textit{In-Domain}) e no conjunto temático externo (\textit{Out-of-Domain}, \texttt{TestTema.csv}), juntamente com os custos de treinamento e latência em \textit{runtime}.
+
+\begin{table}[H]
+\centering
+\caption{Comparativo de desempenho e eficiência dos pipelines avaliados}
+\label{tab:resultados}
+\vspace{0.2cm}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{Modelo / Representação} & \textbf{Acurácia} & \textbf{Prec. Macro} & \textbf{Rec. Macro} & \textbf{F1-Macro} & \textbf{F1-Macro Tema} & \textbf{Treino (s)} & \textbf{Runtime E2E (ms)} \\
+\midrule
+TF-IDF Char (3,5) + LinearSVC     & 0,7513 & 0,7246 & \textbf{0,7376} & \textbf{0,7293} & 0,6865 & 0,74 & \textbf{2,85} \\
+TF-IDF + Reg. Logística (Tuned)   & 0,7440 & 0,7156 & 0,7256 & 0,7196 & 0,6811 & 17,52 & 3,05 \\
+BoW (1,2) + Reg. Logística        & 0,7440 & 0,7153 & 0,7244 & 0,7190 & 0,6874 & 0,27 & 3,56 \\
+TF-IDF + LinearSVC (Tuned)        & 0,7373 & 0,7080 & 0,7167 & 0,7115 & 0,6891 & 2,72 & 3,78 \\
+TF-IDF + ComplementNB (Tuned)     & 0,7451 & 0,7133 & 0,7083 & 0,7106 & 0,6857 & 2,12 & 4,18 \\
+BoW (1,2) + Naive Bayes           & \textbf{0,7601} & \textbf{0,7390} & 0,6954 & 0,7070 & \textbf{0,6896} & 0,27 & 4,54 \\
+TF-IDF + Naive Bayes (Tuned)      & 0,7404 & 0,7212 & 0,6582 & 0,6683 & 0,6752 & 1,83 & 3,10 \\
+LeIA (Léxico s/ emoticons)        & 0,5234 & 0,5775 & 0,5797 & 0,5232 & 0,6147 & \textbf{0,00} & \textbf{0,10} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Os resultados mostram que o pipeline \textbf{TF-IDF Char (3,5) + LinearSVC} alcançou o maior \textbf{F1-Macro (0,7293)} no teste padrão, além de treinar em apenas 0,74s e operar com latência ponta a ponta de 2,85\,ms por tweet. A Tabela~\ref{tab:metricas_classe} detalha a precisão, o \textit{recall}, o F1-score e o suporte por classe desse melhor modelo. Já o baseline léxico \textbf{LeIA} obteve F1-Macro de 0,5232 (com 37,4\% dos tweets recebendo escore neutro \texttt{compound=0.0}), evidenciando que dicionários léxicos sofrem com gírias e abreviações quando os emoticons explícitos são removidos.
+
+\begin{table}[H]
+\centering
+\caption{Métricas por classe do melhor modelo (\texttt{TF-IDF Char (3,5) + LinearSVC}) no conjunto de teste}
+\label{tab:metricas_classe}
+\vspace{0.2cm}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Classe} & \textbf{Precisão} & \textbf{Recall} & \textbf{F1-Score} & \textbf{Suporte} \\
+\midrule
+Negativo & 0,84 & 0,78 & 0,81 & 1.281 \\
+Positivo & 0,61 & 0,70 & 0,65 & 645 \\
+\midrule
+\textbf{Média Macro} & 0,72 & 0,74 & 0,73 & 1.926 \\
+\textbf{Média Ponderada} & 0,76 & 0,75 & 0,75 & 1.926 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.82\textwidth]{04_benchmark_ranking_f1_macro.png}
+    \caption{Ranking geral dos pipelines por F1-Macro no conjunto de teste.}
+    \label{fig:ranking}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{05_benchmark_heatmap_metricas.png}
+    \caption{Heatmap comparativo de métricas (globais e por classe) para todos os pipelines.}
+    \label{fig:heatmap_metricas}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \begin{minipage}[t]{0.49\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{06_benchmark_tradeoff_f1_vs_treino.png}
+    \end{minipage}
+    \hfill
+    \begin{minipage}[t]{0.49\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{07_benchmark_latencia_ponta_a_ponta.png}
+    \end{minipage}
+    \caption{Trade-off entre F1-Macro e tempo de treinamento (esquerda) e latência ponta a ponta por tweet (direita).}
+    \label{fig:eficiencia}
+\end{figure}
+
+A Figura~\ref{fig:cm_melhor} apresenta a matriz de confusão do melhor modelo no teste padrão, enquanto a Figura~\ref{fig:in_vs_out} compara o desempenho \textit{in-domain} versus \textit{out-of-domain} (\texttt{TestTema.csv}). Nota-se uma queda moderada e consistente de 2 a 4 pontos percentuais no \texttt{TestTema.csv}, onde o \texttt{BoW (1,2) + Naive Bayes} (0,6896) e o \texttt{TF-IDF + LinearSVC (Tuned)} (0,6891) lideraram com margem estreita.
+
+\begin{figure}[H]
+    \centering
+    \begin{minipage}[t]{0.44\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{09_1_matriz_confusao_tf_idf_char_3_5_linearsvc.png}
+        \caption{Matriz de confusão do melhor pipeline (\texttt{TF-IDF Char (3,5) + LinearSVC}).}
+        \label{fig:cm_melhor}
+    \end{minipage}
+    \hfill
+    \begin{minipage}[t]{0.53\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{11_benchmark_in_domain_vs_out_domain.png}
+        \caption{Comparativo de generalização: Teste Padrão vs. \texttt{TestTema.csv}.}
+        \label{fig:in_vs_out}
+    \end{minipage}
+\end{figure}
+
+As Figuras~\ref{fig:tema_mes_top10}, \ref{fig:tema_top10} e~\ref{fig:tema_heatmap} detalham as predições do melhor modelo temático (\texttt{BoW (1,2) + Naive Bayes}) em comparação aos rótulos reais de \texttt{TestTema.csv} ao longo do tempo e entre os 10 temas mais frequentes.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.92\textwidth]{12_tema_sentimentos_por_mes.png}
+    \caption{Distribuição mensal de sentimentos em \texttt{TestTema.csv}: Real vs. Predito.}
+    \label{fig:tema_mes_top10}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.92\textwidth]{13_tema_top10_sentimentos.png}
+    \caption{Distribuição de sentimentos nos Top 10 temas de \texttt{TestTema.csv}: Real vs. Predito.}
+    \label{fig:tema_top10}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.82\textwidth]{14_tema_heatmap_periodo_x_tema.png}
+    \caption{Percentual de sentimento positivo predito por mês e tema em \texttt{TestTema.csv}.}
+    \label{fig:tema_heatmap}
+\end{figure}
+
+% ==============================================================================
+\section{Análise Crítica, Experimento de Hipótese e Discussão de Erros}
+% ==============================================================================
+\subsection{Impacto dos Emoticons: \textit{Target Leakage} vs. Generalização Real}
+Para comprovar empiricamente por que a remoção dos emoticons ASCII foi adotada no pipeline principal, executou-se um experimento controlado comparando três cenários: (1) Treino COM $\rightarrow$ Teste COM emoticons; (2) Treino SEM $\rightarrow$ Teste SEM emoticons; e (3) Treino COM $\rightarrow$ Teste SEM emoticons.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.82\textwidth]{10_hipotese_emoticons_leakage_vs_generalizacao.png}
+    \caption{Impacto dos emoticons: \textit{Target Leakage} (cenário 1) vs. generalização real sem atalhos (cenários 2 e 3).}
+    \label{fig:hipotese_emoticons}
+\end{figure}
+
+Conforme ilustrado na Figura~\ref{fig:hipotese_emoticons}, quando os emoticons são mantidos em treino e teste, \texttt{LinearSVC} e \texttt{Regressão Logística} saltam artificialmente para \textbf{95,48\%} e \textbf{95,25\%} de F1-Macro. Inspecionando os pesos da Regressão Logística, os tokens \texttt{:(} (peso $-19{,}85$) e \texttt{:)} (peso $+21{,}11$) dominam completamente a decisão. Quando esse modelo treinado com emoticons é testado em textos reais sem emoticons (cenário 3), o desempenho despenca para \textbf{64,57\%} e \textbf{66,80\%}, ficando abaixo do modelo treinado sem emoticons desde o início (\textbf{71,03\%} e \textbf{73,37\%}).
+
+\subsection{Análise Qualitativa de Erros}
+A classe \textbf{Positivo} mostrou-se a mais difícil de classificar (F1 de 0,6521 contra 0,8065 da classe Negativo no melhor modelo), tanto pelo menor volume de exemplos no treino (33,51\%) quanto pelo ruído inerente à supervisão distante. Na inspeção do arquivo \texttt{erros\_melhor\_modelo.csv} (479 erros em 1.926 tweets, taxa de 24,87\% no melhor modelo), destacam-se três padrões recorrentes:
+\begin{itemize}
+    \item \textbf{Mensagens neutras ou factuais rotuladas apenas pelo emoticon:} por exemplo, \textit{``@millajovovicz comentei :( https://t.co/...''} (limpo: \textit{``comentar''}, real: Negativo, predito: Positivo) e \textit{``O Netflix BR vai exibir a série dos Titãs. :)''} (real: Positivo, predito: Negativo). Sem o emoticon, o texto isolado não carrega polaridade semântica.
+    \item \textbf{Gírias, abreviações e variação linguística (PT-PT / PT-BR):} construções como \textit{``É foda se mm Ninguém quer saber de como eu estou Foda se :D''} (real: Positivo devido ao \texttt{:D}, predito: Negativo devido à expressão \textit{``foda se''}) e \textit{``tou bue :)''} ilustram ambiguidade lexical e uso coloquial que confundem o modelo.
+    \item \textbf{Ironia e dependência de contexto:} frases positivas na superfície mas negativas no contexto real (e vice-versa), como \textit{``Excelente, o sistema caiu de novo na hora da entrega...''}, ainda representam limitação conhecida de representações baseadas em frequência de n-gramas.
+    \item \textbf{Confiabilidade dos resultados agregados:} na análise agregada por mês e por tema (Figuras~\ref{fig:tema_mes_top10}, \ref{fig:tema_top10} e~\ref{fig:tema_heatmap}), as tendências gerais de proporção entre positivo e negativo acompanham de forma coerente os rótulos reais, pois parte dos erros individuais se compensa em volume. Ainda assim, o desbalanceamento do treino (66,49\% negativos) e a ausência de classe neutra fazem com que o modelo superestime levemente a negatividade em temas factuais ou informativos, não devendo ser interpretado como medição exata de opinião pública.
+\end{itemize}
+
+% ==============================================================================
+\section{Aplicação Demonstrável}
+% ==============================================================================
+O sistema foi estruturado de forma desacoplada para consumo em produção ou interface interativa por meio da função \texttt{carregar\_modelo\_e\_prever(caminho\_pkl, texto\_usuario, nlp\_model)}. Cada arquivo salvo em \texttt{modelos\_pkl/*.pkl} armazena, além do \texttt{Pipeline} treinado, o conjunto exato de \texttt{stopwords} e as flags de pré-processamento (\texttt{usar\_lema}, \texttt{remover\_emoticons}, \texttt{normalizar\_alongamentos}), garantindo consistência entre treino e inferência.
+
+Em testes com frases inéditas utilizando o melhor artefato salvo (\texttt{tf\_idf\_char\_3\_5\_linearsvc.pkl}), o sistema processou e classificou cada entrada em poucos milissegundos (ex.: \textit{``Adorei demais esse filme, não esperava que fosse tão bom!!''} $\rightarrow$ \textbf{Positivo}, margem $0{,}0275$; porém frases com ironia explícita como \textit{``Excelente, o sistema caiu de novo na hora da entrega...''} evidenciam a limitação de modelos lineares diante de sarcasmo sem contexto semântico profundo).
+
+% ==============================================================================
+\section{Cuidados Éticos, Limitações e Privacidade}
+% ==============================================================================
+\begin{itemize}
+    \item \textbf{Privacidade e anonimização:} todas as menções a usuários (\texttt{@usuario}) e links externos são descartados na primeira etapa de limpeza, não sendo armazenados nos modelos nem exibidos em gráficos.
+    \item \textbf{Vieses de supervisão distante e representatividade:} o corpus baseia-se em tweets de 2018 rotulados por emoticons; portanto, o desempenho reflete o estilo de linguagem da plataforma naquele recorte temporal e não deve ser generalizado como medida objetiva da opinião de toda a população.
+    \item \textbf{Limitações estruturais:} modelos baseados em BoW e TF-IDF não capturam adequadamente ironia, sarcasmo e dependências sintáticas de longo alcance, exigindo cautela em aplicações críticas.
+\end{itemize}
+
+% ==============================================================================
+\section{Declaração sobre o Uso de IA Generativa}
+% ==============================================================================
+Em cumprimento aos critérios de avaliação da disciplina, declaramos que houve uso de ferramenta de Inteligência Artificial generativa (assistente de código e redação técnica) como apoio para:
+\begin{itemize}
+    \item estruturar e refatorar o pipeline modular de benchmarks, cálculo de métricas, serialização em \texttt{.pkl} e geração de gráficos comparativos;
+    \item revisar a organização metodológica e a formatação deste relatório em \LaTeX.
+\end{itemize}
+Todos os trechos de código, experimentos, tabelas numéricas e análises presentes neste documento foram executados, verificados e validados integralmente pelos integrantes da equipe.
+
+% ==============================================================================
+\section{Conclusão}
+% ==============================================================================
+O projeto cumpriu todas as etapas propostas para a análise de sentimentos em textos de redes sociais. A combinação de limpeza específica para o domínio, preservação de negações e prevenção rigorosa de \textit{Target Leakage} permitiu avaliar de forma realista sete pipelines supervisionados e um baseline léxico. O modelo \textbf{TF-IDF Char (3,5) + LinearSVC} destacou-se pelo melhor equilíbrio entre desempenho (\textbf{F1-Macro de 0,7293}), velocidade de treinamento (0,74s) e baixa latência em \textit{runtime} (2,85\,ms/tweet), enquanto o \textbf{BoW (1,2) + Naive Bayes} apresentou a maior robustez na transferência \textit{out-of-domain} (\textbf{F1-Macro de 0,6896} em \texttt{TestTema.csv}). Como trabalho futuro, recomenda-se a comparação com modelos baseados em Transformers em português (como BERTimbau) para lidar com ironia e contexto complexo.
+
+% ==============================================================================
+\begin{thebibliography}{9}
+\bibitem{datasetKaggle}
+A. P. Oliveira, \textit{Portuguese Tweets for Sentiment Analysis}, Kaggle, 2018.
+Disponível em: \url{https://www.kaggle.com/datasets/augustop/portuguese-tweets-for-sentiment-analysis}.
+
+\bibitem{bibliotecaSklearn}
+F. Pedregosa et al., \textit{Scikit-learn: Machine Learning in Python}, Journal of Machine Learning Research, 12, pp. 2825--2830, 2011.
+
+\bibitem{bibliotecaSpacy}
+M. Honnibal, I. Montani, \textit{spaCy 2: Natural language understanding with Bloom embeddings}, 2017.
+
+\bibitem{leiaBrasil}
+R. J. Almeida, \textit{LeIA (Léxico para Inferência Adaptada)}, adaptação do VADER para o português brasileiro.
+Disponível em: \url{https://github.com/rafjaa/LeIA}.
+\end{thebibliography}
+
+\end{document}

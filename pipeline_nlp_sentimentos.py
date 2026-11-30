@@ -26,7 +26,10 @@ import unicodedata
 # ==============================================================================
 # CONFIGURAÇÕES GERAIS (edite aqui conforme sua necessidade)
 # ==============================================================================
-LIMITE_AMOSTRA = 10000               # Use None para processar o dataset completo
+CORPUS_PRINCIPAL_CSV = "NoThemeTweets.csv"  # Ex.: "NoThemeTweets.csv" ou "TrainingDatasets/Train300.csv"
+AVALIAR_TEST_TEMA = True                    # True = avalia também em TestDatasets/TestTema.csv (out-of-domain + tema/mês)
+LIMITE_AMOSTRA = 10000                      # Use None para processar o dataset completo
+LIMITE_TEST_TEMA = None                     # Use None para avaliar todo o TestTema.csv (~5 mil registros)
 USAR_LEMA = True                    # True = lematização com spaCy; False = apenas tokens limpos
 REMOVER_EMOTICONS_PRINCIPAL = True  # True = evita Target Leakage da supervisão distante (:), :(
 NORMALIZAR_ALONGAMENTOS = True      # True = reduz repetições extremas (ex.: kkkkkk -> kk, muuuuito -> muuito)
@@ -100,10 +103,43 @@ LISTA_EMOTICONS_HIPOTESE = [
     ":/", "<3", ":-)", ":-(", "=)", "=(", ":p", ":P", ":'("
 ]
 
+MAPA_SENTIMENTO = {
+    "0": "Negativo",
+    "1": "Positivo",
+    "2": "Neutro",
+    "negativo": "Negativo",
+    "positivo": "Positivo",
+    "neutro": "Neutro",
+}
+
+# Stop words preservadas para análise de sentimentos em português
 PALAVRAS_RELEVANTES_SENTIMENTO = {
+    # Advérbios de negação
     "não", "nao", "nem", "nunca", "jamais", "nada", "ninguém", "ninguem",
-    "sem", "mas", "porém", "contudo", "entretanto", "todavia",
-    "mais", "muito", "pouco", "bem", "mal", "bom", "ruim",
+    "nenhum", "nenhuma", "tampouco", "sequer",
+    # Intensificadores e atenuadores
+    "muito", "muita", "muitos", "muitas", "mais", "menos", "demais",
+    "bem", "mal", "bom", "ruim", "tão", "tao", "tanto", "tanta", "tantos", "tantas",
+    "pouco", "pouca", "poucos", "poucas", "bastante", "apenas", "só", "so",
+    "somente", "quase", "totalmente", "completamente", "extremamente",
+    "super", "mega", "hiper", "meio", "tudo", "todo", "toda", "todos", "todas",
+    # Preposições de direção e relação
+    "contra", "sem", "com", "sobre", "entre", "até", "ate", "para", "pra",
+    "por", "desde", "após", "apos", "antes", "depois", "perante", "sob",
+    # Conjunções adversativas e condicionais
+    "mas", "porém", "porem", "contudo", "todavia", "entretanto", "embora",
+    "apesar", "senão", "senao", "se", "caso", "salvo", "exceto", "ainda",
+    "mesmo", "enquanto", "porque", "pois",
+    # Pronomes interrogativos
+    "quem", "qual", "quais", "quanto", "quanta", "quantos", "quantas",
+    "onde", "como", "quando", "porquê", "quê", "que",
+    # Pronomes pessoais e possessivos
+    "eu", "tu", "ele", "ela", "nós", "nos", "vós", "vos", "eles", "elas",
+    "você", "voce", "vocês", "voces", "me", "mim", "comigo", "te", "ti",
+    "contigo", "si", "consigo", "lhe", "lhes",
+    "meu", "minha", "meus", "minhas", "teu", "tua", "teus", "tuas",
+    "seu", "sua", "seus", "suas", "nosso", "nossa", "nossos", "nossas",
+    "vosso", "vossa", "vossos", "vossas",
 }
 
 RE_URLS = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
@@ -182,11 +218,36 @@ def carregar_stopwords_pt() -> set[str]:
     return nltk_stopwords - PALAVRAS_RELEVANTES_SENTIMENTO
 
 
-def carregar_corpus() -> pd.DataFrame:
-    """Baixa/carrega em cache o dataset NoThemeTweets.csv via kagglehub."""
+def detectar_separador(caminho: str) -> str:
+    """Detecta automaticamente se o CSV usa ';' ou ',' lendo apenas o cabeçalho."""
+    with open(caminho, "r", encoding="utf-8", errors="replace") as f:
+        cabecalho = f.readline()
+    return ";" if cabecalho.count(";") > cabecalho.count(",") else ","
+
+
+def carregar_corpus(arquivo_relativo: str = CORPUS_PRINCIPAL_CSV) -> pd.DataFrame:
+    """Baixa/carrega em cache um CSV do dataset no Kaggle, tratando separador e rótulos."""
     caminho_dataset = kagglehub.dataset_download("augustop/portuguese-tweets-for-sentiment-analysis")
-    arquivo_csv = os.path.join(caminho_dataset, "NoThemeTweets.csv")
-    return pd.read_csv(arquivo_csv)
+    arquivo_csv = os.path.join(caminho_dataset, arquivo_relativo)
+    if not os.path.exists(arquivo_csv):
+        caminho_dataset = kagglehub.dataset_download(
+            "augustop/portuguese-tweets-for-sentiment-analysis",
+            force_download=True,
+        )
+        arquivo_csv = os.path.join(caminho_dataset, arquivo_relativo)
+
+    sep = detectar_separador(arquivo_csv)
+    df = pd.read_csv(arquivo_csv, sep=sep, encoding="utf-8", on_bad_lines="skip")
+    if "sentiment" in df.columns:
+        df["sentiment"] = (
+            df["sentiment"]
+            .astype(str)
+            .str.strip()
+            .str.lower()
+            .map(MAPA_SENTIMENTO)
+            .fillna(df["sentiment"].astype(str).str.strip())
+        )
+    return df
 
 
 # ==============================================================================
@@ -226,6 +287,27 @@ def limpar_texto_para_leia(texto: str, remover_emoticons: bool = True) -> str:
     return RE_ESPACOS.sub(" ", s).strip()
 
 
+def limpar_tema(query: str) -> str:
+    """Normaliza query_used removendo emoticons de supervisão distante para extração de temas."""
+    if not isinstance(query, str):
+        return ""
+    t = unicodedata.normalize("NFKC", html.unescape(query)).lower()
+    t = RE_EMOTICONS_LEAKAGE.sub(" ", t)
+    return RE_ESPACOS.sub(" ", t).strip()
+
+
+def extrair_periodo(serie_datas: pd.Series) -> pd.Series:
+    """Converte tweet_date (formato Twitter ou ISO) para período mensal 'YYYY-MM'."""
+    dt_parsed = pd.to_datetime(
+        serie_datas,
+        format="%a %b %d %H:%M:%S %z %Y",
+        errors="coerce",
+    )
+    if dt_parsed.isna().all():
+        dt_parsed = pd.to_datetime(serie_datas, errors="coerce")
+    return dt_parsed.dt.strftime("%Y-%m")
+
+
 def is_emoji(texto: str) -> bool:
     """Identifica emojis reais pela categoria Unicode 'So' (Symbol, Other)."""
     return any(unicodedata.category(c) == "So" for c in texto)
@@ -256,12 +338,13 @@ def processar_tokens(
 
         palavra = token.lemma_.lower().strip() if usar_lema else termo
         palavra = palavra.lstrip("#")
+        forma_orig = termo.lower().lstrip("#")
 
         # Descarta tokens sem nenhuma letra (ex.: horários '18:30', frações '8/10', símbolos residuais)
         if not any(c.isalpha() for c in palavra):
             continue
 
-        if palavra and palavra not in stopwords_set and len(palavra) > 1:
+        if palavra and palavra not in stopwords_set and forma_orig not in stopwords_set and len(palavra) > 1:
             tokens_processados.append(palavra)
 
     return tokens_processados
@@ -297,17 +380,19 @@ def _obter_caminho_cache(
     normalizar_alongamentos: bool,
     random_state: int,
     stopwords_set: set[str],
+    nome_dataset: str = CORPUS_PRINCIPAL_CSV,
     pasta_cache: str = PASTA_CACHE,
 ) -> str:
     """Gera nome de cache determinístico baseado nas configurações de pré-processamento."""
     assinatura = (
-        f"lim={limite}|lema={usar_lema}|rem_emo={remover_emoticons}|"
+        f"ds={nome_dataset}|lim={limite}|lema={usar_lema}|rem_emo={remover_emoticons}|"
         f"along={normalizar_alongamentos}|rs={random_state}|"
         f"sw={sorted(stopwords_set)}"
     )
     chave = hashlib.md5(assinatura.encode("utf-8")).hexdigest()[:10]
+    slug_ds = re.sub(r"[^a-zA-Z0-9_]+", "_", nome_dataset.lower()).strip("_")
     os.makedirs(pasta_cache, exist_ok=True)
-    return os.path.join(pasta_cache, f"corpus_limpo_{limite or 'full'}_{chave}.pkl")
+    return os.path.join(pasta_cache, f"{slug_ds}_{limite or 'full'}_{chave}.pkl")
 
 
 def limpar_dataset(
@@ -325,6 +410,7 @@ def limpar_dataset(
     n_process: int = 1,
     random_state: int = 42,
     usar_cache: bool = USAR_CACHE_PREPROCESSAMENTO,
+    nome_dataset: str = CORPUS_PRINCIPAL_CSV,
 ) -> pd.DataFrame:
     """
     Limpa o corpus em lote usando nlp.pipe (com suporte a cache em disco).
@@ -341,6 +427,7 @@ def limpar_dataset(
             normalizar_alongamentos=normalizar_alongamentos,
             random_state=random_state,
             stopwords_set=stopwords_norm,
+            nome_dataset=nome_dataset,
         )
         if os.path.exists(caminho_cache):
             print(f"[Cache encontrado] Carregando corpus pré-processado de: {caminho_cache}")
@@ -385,6 +472,11 @@ def limpar_dataset(
     coluna_limpa = f"{coluna_texto}_limpo"
     df_copia[coluna_limpa] = tokens_limpos_lote
 
+    if "query_used" in df_copia.columns:
+        df_copia["tema_limpo"] = df_copia["query_used"].astype(str).map(limpar_tema)
+    if "tweet_date" in df_copia.columns:
+        df_copia["periodo"] = extrair_periodo(df_copia["tweet_date"])
+
     # Remove textos vazios após a limpeza e deduplica
     df_copia = df_copia[df_copia[coluna_limpa].str.strip() != ""].reset_index(drop=True)
     total_antes = len(df_copia)
@@ -401,6 +493,23 @@ def limpar_dataset(
         print(f"[Cache salvo] {caminho_cache}")
 
     return df_copia
+
+
+def remover_vazamento_entre_conjuntos(
+    df_principal: pd.DataFrame,
+    df_externo: pd.DataFrame,
+    coluna_texto_limpo: str = "tweet_text_limpo",
+) -> pd.DataFrame:
+    """Remove do corpus principal quaisquer textos presentes no conjunto de teste externo."""
+    if df_externo is None or df_externo.empty:
+        return df_principal
+    textos_externos = set(df_externo[coluna_texto_limpo].astype(str))
+    antes = len(df_principal)
+    df_filtrado = df_principal[~df_principal[coluna_texto_limpo].astype(str).isin(textos_externos)].reset_index(drop=True)
+    removidos = antes - len(df_filtrado)
+    if removidos > 0:
+        print(f"[Anti-vazamento] {removidos:,} registros removidos do corpus principal por aparecerem em TestTema.csv.".replace(",", "."))
+    return df_filtrado
 
 
 # ==============================================================================
@@ -469,6 +578,22 @@ def plotar_analise_exploratoria(
     print(df_eda[["qtd_caracteres", "qtd_palavras"]].describe().round(2))
     print("\n=== Tamanho Médio (Palavras) por Classe ===")
     print(df_eda.groupby("sentiment")["qtd_palavras"].describe().round(2))
+
+    # Estatísticas de vocabulário único, diversidade lexical (TTR) e tamanho de palavra
+    tokens_gerais = [tok for txt in df_eda["tweet_text_limpo"].astype(str) for tok in txt.split()]
+    vocab_geral = set(tokens_gerais)
+    ttr_geral = len(vocab_geral) / max(len(tokens_gerais), 1)
+    tam_palavras = pd.Series([len(tok) for tok in tokens_gerais if not is_emoji(tok)], dtype="int64")
+    print(f"\n=== Vocabulário e Diversidade Lexical ===")
+    print(
+        f"Total de tokens: {len(tokens_gerais):,} | Vocabulário único: {len(vocab_geral):,} | "
+        f"TTR: {ttr_geral:.4f} | Tam. médio palavra: {tam_palavras.mean():.2f} chars (mediana={tam_palavras.median():.0f})".replace(",", ".")
+    )
+    for cls in sorted(df_eda["sentiment"].unique()):
+        toks_cls = [tok for txt in df_eda[df_eda["sentiment"] == cls]["tweet_text_limpo"].astype(str) for tok in txt.split()]
+        vocab_cls = len(set(toks_cls))
+        ttr_cls = vocab_cls / max(len(toks_cls), 1)
+        print(f"   - {cls}: {len(toks_cls):,} tokens | {vocab_cls:,} únicos | TTR={ttr_cls:.4f}".replace(",", "."))
 
     # --- Imagem 1: Distribuição de Classes ---
     paleta_base = ["#4C72B0", "#DD8452", "#55A868", "#C44E52", "#8172B3"]
@@ -559,6 +684,25 @@ def plotar_analise_exploratoria(
 
         slug_classe = re.sub(r"[^a-zA-Z0-9_]+", "_", str(classe).lower()).strip("_")
         _exibir_e_salvar(fig, f"03_{idx}_eda_top_termos_{slug_classe}.png", pasta_saida)
+
+    # --- Imagem 3b: Distribuição Temporal (quando tweet_date / periodo estiver disponível) ---
+    if "periodo" not in df_eda.columns and "tweet_date" in df_eda.columns:
+        df_eda["periodo"] = extrair_periodo(df_eda["tweet_date"])
+
+    if "periodo" in df_eda.columns and df_eda["periodo"].notna().any():
+        df_temp = df_eda.dropna(subset=["periodo"])
+        dist_temp = pd.crosstab(df_temp["periodo"], df_temp["sentiment"]).sort_index()
+        if not dist_temp.empty:
+            fig, ax = plt.subplots(figsize=(max(9.0, len(dist_temp) * 0.75), 4.8))
+            cores_temp = [paleta_base[i % len(paleta_base)] for i in range(len(dist_temp.columns))]
+            dist_temp.plot(kind="bar", stacked=True, ax=ax, color=cores_temp, edgecolor="#222222", linewidth=0.6)
+            ax.set_title("Distribuição Temporal das Mensagens por Sentimento", fontsize=13, fontweight="bold", pad=14)
+            ax.set_xlabel("Período (Mês)", fontsize=11)
+            ax.set_ylabel("Quantidade de Tweets", fontsize=11)
+            ax.tick_params(axis="x", rotation=45)
+            ax.legend(title="Sentimento", frameon=True, facecolor="white", edgecolor="#CCCCCC")
+            _estilizar_eixo(ax, grade_eixo="y")
+            _exibir_e_salvar(fig, "03b_eda_distribuicao_temporal.png", pasta_saida)
 
 
 # ==============================================================================
@@ -681,6 +825,7 @@ def executar_suite_benchmarks(
     experimentos: list[dict],
     stopwords_set: set[str],
     nlp_model,
+    df_teste_tema: pd.DataFrame = None,
     usar_lema: bool = USAR_LEMA,
     remover_emoticons: bool = REMOVER_EMOTICONS_PRINCIPAL,
     normalizar_alongamentos: bool = NORMALIZAR_ALONGAMENTOS,
@@ -695,6 +840,7 @@ def executar_suite_benchmarks(
     """
     Executa todos os pipelines declarados (com ou sem GridSearchCV),
     coleta métricas da rubrica + tempos e serializa cada modelo em .pkl.
+    Quando `df_teste_tema` é fornecido, avalia também a generalização out-of-domain.
     """
     X_treino = df_treino["tweet_text_limpo"].astype(str)
     y_treino = df_treino["sentiment"]
@@ -703,6 +849,16 @@ def executar_suite_benchmarks(
 
     classes = sorted(y_teste.unique())
     amostra_runtime = df_teste["tweet_text"].astype(str).iloc[:min(n_amostras_runtime, len(df_teste))].tolist()
+
+    tem_tema = df_teste_tema is not None and not df_teste_tema.empty
+    if tem_tema:
+        df_tema_eval = df_teste_tema[df_teste_tema["sentiment"].isin(classes)].reset_index(drop=True)
+        X_teste_tema = df_tema_eval["tweet_text_limpo"].astype(str)
+        y_teste_tema = df_tema_eval["sentiment"]
+    else:
+        df_tema_eval = None
+        X_teste_tema = None
+        y_teste_tema = None
 
     resultados = []
     detalhes_modelos = {}
@@ -759,6 +915,16 @@ def executar_suite_benchmarks(
         cm = confusion_matrix(y_teste, y_pred, labels=classes)
         report = classification_report(y_teste, y_pred, zero_division=0)
 
+        # 3b. Avaliação out-of-domain em TestTema.csv (se habilitado)
+        if tem_tema:
+            y_pred_tema = melhor_pipeline.predict(X_teste_tema)
+            acc_tema = accuracy_score(y_teste_tema, y_pred_tema)
+            f1_tema = f1_score(y_teste_tema, y_pred_tema, average="macro", zero_division=0)
+        else:
+            y_pred_tema = None
+            acc_tema = np.nan
+            f1_tema = np.nan
+
         # 4. Latência em runtime (1 tweet por vez)
         latencias = medir_latencia_runtime_ml(
             melhor_pipeline,
@@ -809,18 +975,23 @@ def executar_suite_benchmarks(
         }
         for idx_c, cls in enumerate(classes):
             linha[f"F1_{cls}"] = f1_c[idx_c]
+        if tem_tema:
+            linha["Acurácia_Tema"] = acc_tema
+            linha["F1_Macro_Tema"] = f1_tema
 
         resultados.append(linha)
         detalhes_modelos[nome] = {
             "pipeline": melhor_pipeline,
             "y_pred": y_pred,
+            "y_pred_tema": y_pred_tema,
             "confusion_matrix": cm,
             "classification_report": report,
             "melhores_params": melhores_params,
             "caminho_pkl": caminho_pkl,
         }
+        msg_tema = f" | F1-Tema: {f1_tema:.4f}" if tem_tema else ""
         print(
-            f"   F1-Macro: {f1_m:.4f} | Acurácia: {acc:.4f} | "
+            f"   F1-Macro: {f1_m:.4f}{msg_tema} | Acurácia: {acc:.4f} | "
             f"Treino: {tempo_treino_s:.2f}s | Runtime E2E: {latencias['runtime_e2e_ms']:.2f}ms | "
             f"Salvo: {caminho_pkl} ({tamanho_mb:.2f} MB)"
         )
@@ -876,10 +1047,28 @@ def executar_suite_benchmarks(
         for idx_c, cls in enumerate(classes):
             linha_leia[f"F1_{cls}"] = f1_c[idx_c]
 
+        if tem_tema:
+            textos_leia_tema = [
+                limpar_texto_para_leia(t, remover_emoticons=remover_emoticons_leia)
+                for t in df_tema_eval["tweet_text"].astype(str)
+            ]
+            y_pred_leia_tema = [
+                rotulo_pos if sia.polarity_scores(t)["compound"] >= 0.0 else rotulo_neg
+                for t in textos_leia_tema
+            ]
+            acc_leia_tema = accuracy_score(y_teste_tema, y_pred_leia_tema)
+            f1_leia_tema = f1_score(y_teste_tema, y_pred_leia_tema, average="macro", zero_division=0)
+            linha_leia["Acurácia_Tema"] = acc_leia_tema
+            linha_leia["F1_Macro_Tema"] = f1_leia_tema
+        else:
+            y_pred_leia_tema = None
+            f1_leia_tema = np.nan
+
         resultados.append(linha_leia)
         detalhes_modelos[nome_leia] = {
             "pipeline": None,
             "y_pred": np.array(y_pred_leia),
+            "y_pred_tema": np.array(y_pred_leia_tema) if y_pred_leia_tema is not None else None,
             "confusion_matrix": cm,
             "classification_report": classification_report(y_teste, y_pred_leia, zero_division=0),
             "melhores_params": {
@@ -888,8 +1077,9 @@ def executar_suite_benchmarks(
             },
             "caminho_pkl": None,
         }
+        msg_leia_tema = f" | F1-Tema: {f1_leia_tema:.4f}" if tem_tema else ""
         print(
-            f"   F1-Macro: {f1_m:.4f} | Acurácia: {acc:.4f} | Runtime: {runtime_leia_ms:.2f}ms | "
+            f"   F1-Macro: {f1_m:.4f}{msg_leia_tema} | Acurácia: {acc:.4f} | Runtime: {runtime_leia_ms:.2f}ms | "
             f"Neutros (compound=0.0): {pct_neutros:.1f}%"
         )
 
@@ -1116,6 +1306,138 @@ def plotar_relatorio_benchmarks(
 
         slug = re.sub(r"[^a-zA-Z0-9_]+", "_", nome.lower()).strip("_")
         _exibir_e_salvar(fig, f"09_{rank}_matriz_confusao_{slug}.png", pasta_saida)
+
+
+def plotar_analise_tema_e_dominio(
+    df_bench: pd.DataFrame,
+    detalhes: dict,
+    df_teste_tema: pd.DataFrame,
+    classes: list[str],
+    pasta_saida: str = PASTA_GRAFICOS,
+):
+    """
+    Gera gráficos complementares (11 a 14) avaliando generalização out-of-domain
+    em TestTema.csv: comparativo In-Domain vs Out-of-Domain, distribuição por mês,
+    distribuição por Top 10 temas e heatmap Tema x Mês.
+    """
+    if df_teste_tema is None or df_teste_tema.empty or "F1_Macro_Tema" not in df_bench.columns:
+        return
+
+    df_valid = df_bench.dropna(subset=["F1_Macro_Tema"]).sort_values(by="F1_Macro_Tema", ascending=True).reset_index(drop=True)
+    if df_valid.empty:
+        return
+
+    # --- Imagem 11: Comparativo In-Domain (Teste Padrão) vs Out-of-Domain (TestTema) ---
+    fig, ax = plt.subplots(figsize=(10.5, max(5.0, len(df_valid) * 0.72)))
+    y_pos = np.arange(len(df_valid))
+    h = 0.36
+    vals_in = df_valid["F1_Macro"].values * 100
+    vals_out = df_valid["F1_Macro_Tema"].values * 100
+
+    b1 = ax.barh(y_pos - h / 2, vals_in, height=h, color="#4C72B0", edgecolor="#222222", linewidth=0.5, label="Teste Padrão (In-Domain)")
+    b2 = ax.barh(y_pos + h / 2, vals_out, height=h, color="#DD8452", edgecolor="#222222", linewidth=0.5, label="TestTema.csv (Out-of-Domain)")
+
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(df_valid["Experimento"], fontsize=10)
+    ax.set_xlim(0, min(110, max(vals_in.max(), vals_out.max()) + 12))
+    ax.set_xlabel("F1-Macro (%)", fontsize=11)
+    ax.set_title("Generalização: Teste Padrão vs. TestTema.csv (Out-of-Domain)", fontsize=13, fontweight="bold", pad=14)
+    ax.legend(loc="lower right", frameon=True, facecolor="white", edgecolor="#CCCCCC")
+    _estilizar_eixo(ax, grade_eixo="x")
+
+    for barra, val in zip(b1, vals_in):
+        ax.text(val + 0.6, barra.get_y() + barra.get_height() / 2, f"{val:.1f}%", va="center", ha="left", fontsize=8.5, fontweight="bold")
+    for barra, val in zip(b2, vals_out):
+        ax.text(val + 0.6, barra.get_y() + barra.get_height() / 2, f"{val:.1f}%", va="center", ha="left", fontsize=8.5, fontweight="bold")
+    _exibir_e_salvar(fig, "11_benchmark_in_domain_vs_out_domain.png", pasta_saida)
+
+    # Seleciona o melhor modelo especificamente em TestTema.csv
+    melhor_tema_row = df_bench.dropna(subset=["F1_Macro_Tema"]).sort_values(
+        by=["F1_Macro_Tema", "Acurácia_Tema"], ascending=False
+    ).iloc[0]
+    melhor_modelo_tema = melhor_tema_row["Experimento"]
+    y_pred_tema = detalhes[melhor_modelo_tema].get("y_pred_tema")
+    if y_pred_tema is None:
+        return
+
+    df_analise = df_teste_tema[df_teste_tema["sentiment"].isin(classes)].copy().reset_index(drop=True)
+    df_analise["sentimento_predito"] = y_pred_tema
+    if "periodo" not in df_analise.columns and "tweet_date" in df_analise.columns:
+        df_analise["periodo"] = extrair_periodo(df_analise["tweet_date"])
+
+    cores_cls = ["#C44E52", "#1B9E77"] if len(classes) == 2 else ["#C44E52", "#8C8C8C", "#1B9E77"][:len(classes)]
+
+    # --- Imagem 12: Sentimentos por Mês (Real vs Predito) ---
+    if "periodo" in df_analise.columns and df_analise["periodo"].notna().any():
+        df_dt = df_analise.dropna(subset=["periodo"])
+        dist_per_real = pd.crosstab(df_dt["periodo"], df_dt["sentiment"]).reindex(columns=classes, fill_value=0).sort_index()
+        dist_per_pred = pd.crosstab(df_dt["periodo"], df_dt["sentimento_predito"]).reindex(columns=classes, fill_value=0).sort_index()
+
+        fig, axes = plt.subplots(1, 2, figsize=(14.5, 5.2), sharey=True)
+        dist_per_real.plot(kind="bar", stacked=True, ax=axes[0], color=cores_cls, edgecolor="#222222", linewidth=0.5)
+        axes[0].set_title("Sentimentos por Mês — Real (TestTema.csv)", fontsize=12, fontweight="bold")
+        axes[0].set_xlabel("Período (Mês)")
+        axes[0].set_ylabel("Quantidade de Tweets")
+        axes[0].tick_params(axis="x", rotation=45)
+        _estilizar_eixo(axes[0], grade_eixo="y")
+
+        dist_per_pred.plot(kind="bar", stacked=True, ax=axes[1], color=cores_cls, edgecolor="#222222", linewidth=0.5)
+        axes[1].set_title(f"Sentimentos por Mês — Predito ({melhor_modelo_tema})", fontsize=12, fontweight="bold")
+        axes[1].set_xlabel("Período (Mês)")
+        axes[1].tick_params(axis="x", rotation=45)
+        _estilizar_eixo(axes[1], grade_eixo="y")
+        _exibir_e_salvar(fig, "12_tema_sentimentos_por_mes.png", pasta_saida)
+
+    # --- Imagem 13: Sentimentos por Tema (Top 10 — Real vs Predito) ---
+    if "tema_limpo" in df_analise.columns and df_analise["tema_limpo"].str.len().gt(0).any():
+        top10_temas = df_analise.loc[df_analise["tema_limpo"].str.len() > 0, "tema_limpo"].value_counts().head(10).index
+        df_top_t = df_analise[df_analise["tema_limpo"].isin(top10_temas)]
+
+        dist_t_real = pd.crosstab(df_top_t["tema_limpo"], df_top_t["sentiment"]).reindex(index=top10_temas, columns=classes, fill_value=0)
+        dist_t_pred = pd.crosstab(df_top_t["tema_limpo"], df_top_t["sentimento_predito"]).reindex(index=top10_temas, columns=classes, fill_value=0)
+
+        fig, axes = plt.subplots(1, 2, figsize=(15, 5.6), sharey=True)
+        dist_t_real.plot(kind="barh", stacked=True, ax=axes[0], color=cores_cls, edgecolor="#222222", linewidth=0.5)
+        axes[0].invert_yaxis()
+        axes[0].set_title("Top 10 Temas — Real (TestTema.csv)", fontsize=12, fontweight="bold")
+        axes[0].set_xlabel("Quantidade de Tweets")
+        axes[0].set_ylabel("Tema")
+        _estilizar_eixo(axes[0], grade_eixo="x")
+
+        dist_t_pred.plot(kind="barh", stacked=True, ax=axes[1], color=cores_cls, edgecolor="#222222", linewidth=0.5)
+        axes[1].set_title(f"Top 10 Temas — Predito ({melhor_modelo_tema})", fontsize=12, fontweight="bold")
+        axes[1].set_xlabel("Quantidade de Tweets")
+        _estilizar_eixo(axes[1], grade_eixo="x")
+        _exibir_e_salvar(fig, "13_tema_top10_sentimentos.png", pasta_saida)
+
+        # --- Imagem 14: Heatmap Tema x Mês (% Positivo Predito) ---
+        if "periodo" in df_top_t.columns and df_top_t["periodo"].notna().any():
+            df_cruz = df_top_t.dropna(subset=["periodo"]).copy()
+            rot_pos = "Positivo" if "Positivo" in classes else classes[-1]
+            df_cruz["is_pos_pred"] = (df_cruz["sentimento_predito"] == rot_pos).astype(float) * 100
+            pivot_pt = df_cruz.pivot_table(index="tema_limpo", columns="periodo", values="is_pos_pred", aggfunc="mean").reindex(index=top10_temas)
+
+            if not pivot_pt.empty:
+                fig, ax = plt.subplots(figsize=(max(9.5, len(pivot_pt.columns) * 1.1), 5.8))
+                im = ax.imshow(pivot_pt.values, cmap="RdYlGn", vmin=0, vmax=100, aspect="auto")
+                ax.set_xticks(np.arange(len(pivot_pt.columns)))
+                ax.set_xticklabels(pivot_pt.columns, rotation=45, ha="right", fontsize=9.5)
+                ax.set_yticks(np.arange(len(pivot_pt.index)))
+                ax.set_yticklabels(pivot_pt.index, fontsize=10)
+                ax.set_title(f"% de Sentimento {rot_pos} por Mês e Tema — {melhor_modelo_tema}", fontsize=12.5, fontweight="bold", pad=14)
+                ax.set_xlabel("Período (Mês)")
+                ax.set_ylabel("Tema (Top 10)")
+
+                for i in range(pivot_pt.shape[0]):
+                    for j in range(pivot_pt.shape[1]):
+                        val = pivot_pt.values[i, j]
+                        if np.isfinite(val):
+                            cor_txt = "white" if (val < 25 or val > 75) else "#111111"
+                            ax.text(j, i, f"{val:.1f}%", ha="center", va="center", color=cor_txt, fontsize=8.8, fontweight="bold")
+
+                cbar = fig.colorbar(im, ax=ax, pad=0.02)
+                cbar.set_label(f"% {rot_pos}", fontsize=10)
+                _exibir_e_salvar(fig, "14_tema_heatmap_periodo_x_tema.png", pasta_saida)
 
 
 def inspecionar_erros(
@@ -1419,8 +1741,8 @@ def main():
         usar_lema=USAR_LEMA,
     )
     stopwords_pt = carregar_stopwords_pt()
-    dataset_tweets = carregar_corpus()
-    print(f"Corpus original carregado: {len(dataset_tweets):,} registros".replace(",", "."))
+    dataset_tweets = carregar_corpus(CORPUS_PRINCIPAL_CSV)
+    print(f"Corpus principal ({CORPUS_PRINCIPAL_CSV}) carregado: {len(dataset_tweets):,} registros".replace(",", "."))
 
     print("\n=== 2. PRÉ-PROCESSAMENTO E LIMPEZA ===")
     dataset_limpo = limpar_dataset(
@@ -1434,7 +1756,27 @@ def main():
         n_process=N_PROCESS_SPACY,
         random_state=RANDOM_STATE,
         usar_cache=USAR_CACHE_PREPROCESSAMENTO,
+        nome_dataset=CORPUS_PRINCIPAL_CSV,
     )
+
+    dataset_tema_limpo = None
+    if AVALIAR_TEST_TEMA:
+        print("\n=== 2b. CARREGANDO E LIMPANDO TESTE OUT-OF-DOMAIN (TestTema.csv) ===")
+        df_tema_bruto = carregar_corpus("TestDatasets/TestTema.csv")
+        dataset_tema_limpo = limpar_dataset(
+            dataframe=df_tema_bruto,
+            stopwords_set=stopwords_pt,
+            nlp_model=nlp_model,
+            limite=LIMITE_TEST_TEMA,
+            usar_lema=USAR_LEMA,
+            remover_emoticons=REMOVER_EMOTICONS_PRINCIPAL,
+            normalizar_alongamentos=NORMALIZAR_ALONGAMENTOS,
+            n_process=N_PROCESS_SPACY,
+            random_state=RANDOM_STATE,
+            usar_cache=USAR_CACHE_PREPROCESSAMENTO,
+            nome_dataset="TestDatasets/TestTema.csv",
+        )
+        dataset_limpo = remover_vazamento_entre_conjuntos(dataset_limpo, dataset_tema_limpo)
 
     print("\n=== 3. ANÁLISE EXPLORATÓRIA (EDA) ===")
     plotar_analise_exploratoria(dataset_limpo, n_termos=10, pasta_saida=PASTA_GRAFICOS)
@@ -1449,6 +1791,7 @@ def main():
         experimentos=obter_grade_experimentos(),
         stopwords_set=stopwords_pt,
         nlp_model=nlp_model,
+        df_teste_tema=dataset_tema_limpo,
         usar_lema=USAR_LEMA,
         remover_emoticons=REMOVER_EMOTICONS_PRINCIPAL,
         normalizar_alongamentos=NORMALIZAR_ALONGAMENTOS,
@@ -1469,9 +1812,13 @@ def main():
 
     colunas_exibicao = [
         "Experimento", "Acurácia", "Precision_Macro", "Recall_Macro", "F1_Macro",
+    ]
+    if "F1_Macro_Tema" in df_bench.columns:
+        colunas_exibicao.extend(["Acurácia_Tema", "F1_Macro_Tema"])
+    colunas_exibicao.extend([
         "F1_CV_Treino", "Tempo_Treino_s", "Tempo_Teste_Lote_s",
         "Runtime_Modelo_ms", "Runtime_E2E_ms", "Tamanho_PKL_MB",
-    ]
+    ])
     print("\n=== TABELA COMPARATIVA FINAL ===")
     print(df_bench[colunas_exibicao].round(4).to_string(index=False))
 
@@ -1482,6 +1829,8 @@ def main():
 
     print("\n=== 5. GERANDO GRÁFICOS DESACOPLADOS E ANÁLISE DE ERROS ===")
     plotar_relatorio_benchmarks(df_bench, detalhes, classes_nomes, top_n_matrizes=4, pasta_saida=PASTA_GRAFICOS)
+    if dataset_tema_limpo is not None:
+        plotar_analise_tema_e_dominio(df_bench, detalhes, dataset_tema_limpo, classes_nomes, pasta_saida=PASTA_GRAFICOS)
 
     erros_top = inspecionar_erros(df_teste, detalhes, melhor_nome, n=10, pasta_saida=PASTA_GRAFICOS)
     print(erros_top.to_string(index=False))

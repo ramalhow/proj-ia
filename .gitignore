@@ -1,0 +1,10 @@
+# Ambientes e cache local
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.vscode/
+
+# Cache de pré-processamento e downloads temporários
+cache_dados/
+*.zip
