@@ -11,6 +11,7 @@
 \usepackage{float}
 \usepackage{xcolor}
 \usepackage{hyperref}
+\usepackage{amsmath}
 
 \graphicspath{{graficos/}}
 
@@ -31,9 +32,9 @@
     \Large Relatório Técnico
 }
 \author{
-    Nome do Aluno 1 \\ \href{mailto:aluno1@academico.ifpb.edu.br}{aluno1@academico.ifpb.edu.br} \and
-    Nome do Aluno 2 \\ \href{mailto:aluno2@academico.ifpb.edu.br}{aluno2@academico.ifpb.edu.br} \and
-    Nome do Aluno 3 \\ \href{mailto:aluno3@academico.ifpb.edu.br}{aluno3@academico.ifpb.edu.br}
+    Amanda Gabriela dos Santos Vasconcelos  \\ \href{mailto:vasconcelos.amanda@academico.ifpb.edu.br}{vasconcelos.amanda@academico.ifpb.edu.br} \and
+    Arthur Ramalho Souza Alves \\ \href{mailto:arthur.ramalho@academico.ifpb.edu.br}{arthur.ramalho@academico.ifpb.edu.br} \and
+    Romero Galdino de Albuquerque \\ \href{mailto:romero.albuquerque@academico.ifpb.edu.br}{romero.albuquerque@academico.ifpb.edu.br}
 }
 \date{Novembro de 2026}
 
@@ -72,7 +73,7 @@ Foi utilizado o conjunto aberto \textit{Portuguese Tweets for Sentiment Analysis
 \end{itemize}
 
 \subsection{Licença e Termos de Uso}
-O conjunto de dados é disponibilizado publicamente na plataforma Kaggle (licença especificada no cartão do dataset na página do repositório, para uso educacional e de pesquisa), com atribuição explícita ao autor/repositório original~\cite{datasetKaggle}. Em conformidade com os termos de uso e com as diretrizes éticas do projeto, os arquivos brutos não foram redistribuídos no repositório de código (sendo baixados sob demanda via \texttt{kagglehub}), e nenhuma tentativa de identificação de usuários por trás das menções foi realizada.
+O conjunto de dados é disponibilizado publicamente na plataforma Kaggle sob a licença Creative Commons Atribuição-NãoComercial-CompartilhaIgual 4.0 Internacional (\href{https://creativecommons.org/licenses/by-nc-sa/4.0/}{CC BY-NC-SA 4.0}), com atribuição explícita ao autor e ao repositório original~\cite{datasetKaggle}. Em conformidade com esses termos, o uso neste trabalho restringe-se a fins educacionais e de pesquisa (não comerciais), assegurando-se que eventuais artefatos derivados sejam compartilhados sob a mesma licença. Adicionalmente, em alinhamento com os termos de uso e as diretrizes éticas do projeto, os arquivos brutos não foram redistribuídos no repositório de código (sendo baixados sob demanda via \texttt{kagglehub}), e nenhuma tentativa de identificação dos usuários por trás das menções foi realizada.
 
 \subsection{Amostragem, Rótulos e Prevenção de Vazamento}
 Os rótulos dos conjuntos \texttt{NoThemeTweets.csv} e \texttt{TestTema.csv} (\texttt{Positivo} e \texttt{Negativo}) foram originalmente gerados por \textbf{supervisão distante} a partir da presença de emoticons ASCII positivos (como \texttt{:)}) ou negativos (como \texttt{:(}) nos tweets. Optou-se por trabalhar com essa formulação binária porque os arquivos principais e de teste temático do repositório contêm exclusivamente essas duas classes (a classe \texttt{Neutro} aparece apenas em arquivos auxiliares distintos, como \texttt{TweetsNeutralHash.csv} e \texttt{Train3Classes.csv}). Para viabilizar experimentos iterativos locais com validação cruzada, aplicou-se uma amostragem estratificada inicial de 10.000 registros sobre \texttt{NoThemeTweets.csv}. Após a limpeza textual, remoção de textos vazios, deduplicação por \texttt{tweet\_text\_limpo} (321 duplicatas removidas, 3,22\%) e remoção anti-vazamento de 36 tweets que também constavam em \texttt{TestTema.csv}, o corpus principal consolidou \textbf{9.627 registros únicos} (7.701 para treino e 1.926 para teste interno). Já \texttt{TestTema.csv} resultou em \textbf{4.869 registros únicos} após deduplicação (113 duplicatas removidas, 2,27\%).
